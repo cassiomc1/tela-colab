@@ -5,7 +5,7 @@ mesclar vídeos, adicionar áudio, listar/baixar arquivos e liberar VRAM.
 Mantém um `tela serve` quente por checkpoint (imagem ou vídeo) e troca quando preciso.
 Acesso protegido por token: header `Authorization: Bearer <TOKEN>` (ou `?token=` nos downloads).
 """
-import base64, json, os, secrets, shutil, subprocess, time, urllib.request, uuid
+import base64, json, os, secrets, shutil, subprocess, threading, time, urllib.request, uuid
 from pathlib import Path
 
 import uvicorn
@@ -119,11 +119,32 @@ def _new(ext: str, prefix: str) -> Path:
     return OUT / f"{prefix}-{time.strftime('%H%M%S')}-{uuid.uuid4().hex[:6]}.{ext}"
 
 
+JOBS: dict[str, dict] = {}
+_gpu = threading.Lock()
+
+
+def _job(kind: str, fn, *a) -> dict:
+    """Roda o render numa thread (o túnel corta requisições > 100 s). Consulte com get_job."""
+    jid = uuid.uuid4().hex[:8]
+    JOBS[jid] = {"id": jid, "kind": kind, "state": "queued", "started": time.time()}
+
+    def run():
+        with _gpu:
+            JOBS[jid]["state"] = "running"
+            try:
+                JOBS[jid].update(state="done", result=fn(*a))
+            except Exception as e:  # noqa: BLE001
+                JOBS[jid].update(state="error", error=str(e)[-3000:])
+            JOBS[jid]["elapsed_s"] = round(time.time() - JOBS[jid]["started"], 1)
+
+    threading.Thread(target=run, daemon=True).start()
+    return {"job_id": jid, "state": "queued", "hint": "chame get_job(job_id) a cada ~30 s até state=done"}
+
+
 mcp = FastMCP("tela", transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
 
 
-@mcp.tool()
-def generate_image(prompt: str, size: str = "1216x1664", seed: int = -1, ref_image: str = "") -> dict:
+def _generate_image(prompt: str, size: str = "1216x1664", seed: int = -1, ref_image: str = "") -> dict:
     """Gera uma imagem (PNG) com MiniMax-H3-Image. size: 'WxH' (ex. 1216x1664, 2432x3328, 3552x4736) ou '<n>mp'.
     ref_image: nome/caminho de uma imagem já enviada para usar como referência (<Picture 1> no prompt)."""
     out = _new("png", "img")
@@ -137,8 +158,7 @@ def generate_image(prompt: str, size: str = "1216x1664", seed: int = -1, ref_ima
     return {"file": out.name, "url": _url(out), "stats": res}
 
 
-@mcp.tool()
-def generate_video(prompt: str, frames: int = 73, size: str = "736x1312", seed: int = -1, audio: str = "generate",
+def _generate_video(prompt: str, frames: int = 73, size: str = "736x1312", seed: int = -1, audio: str = "generate",
                    first_frame: str = "", last_frame: str = "") -> dict:
     """Gera vídeo MP4 com áudio (FL2VA, Spark+TeaCache). frames: 24 fps → 73≈3s, 121≈5s, 241≈10s.
     size: 736x1312 (vertical), 1312x736 (horizontal), 576x1024. audio: generate|none.
@@ -154,8 +174,7 @@ def generate_video(prompt: str, frames: int = 73, size: str = "736x1312", seed: 
     return {"file": out.name, "url": _url(out), "stats": res}
 
 
-@mcp.tool()
-def merge_videos(files: list[str], crossfade: float = 0.0) -> dict:
+def _merge_videos(files: list[str], crossfade: float = 0.0) -> dict:
     """Junta vídeos na ordem dada num único MP4 (re-encode H.264/AAC). crossfade em segundos (0 = corte seco)."""
     paths = [_resolve(f) for f in files]
     out = _new("mp4", "merge")
@@ -197,6 +216,43 @@ def add_audio(video: str, audio: str, replace: bool = True) -> dict:
     if p.returncode != 0:
         raise RuntimeError(p.stderr[-2000:])
     return {"file": out.name, "url": _url(out)}
+
+
+@mcp.tool()
+def generate_image(prompt: str, size: str = "1216x1664", seed: int = -1, ref_image: str = "") -> dict:
+    """Inicia geração de imagem PNG (MiniMax-H3-Image). Retorna job_id; acompanhe com get_job.
+    size: 'WxH' (1216x1664, 736x1312, 2432x3328, 3552x4736). ref_image: arquivo enviado, citado como <Picture 1>."""
+    return _job("image", _generate_image, prompt, size, seed, ref_image)
+
+
+@mcp.tool()
+def generate_video(prompt: str, frames: int = 73, size: str = "736x1312", seed: int = -1, audio: str = "generate",
+                   first_frame: str = "", last_frame: str = "") -> dict:
+    """Inicia geração de vídeo MP4 com áudio (FL2VA). frames a 24 fps: 73≈3s, 121≈5s, 241≈10s.
+    size: 736x1312 vertical, 1312x736 horizontal. first_frame/last_frame: imagem já gerada/enviada.
+    Retorna job_id; acompanhe com get_job."""
+    return _job("video", _generate_video, prompt, frames, size, seed, audio, first_frame, last_frame)
+
+
+@mcp.tool()
+def merge_videos(files: list[str], crossfade: float = 0.0) -> dict:
+    """Inicia junção de vídeos na ordem dada (crossfade em s; 0 = corte seco). Retorna job_id."""
+    return _job("merge", _merge_videos, files, crossfade)
+
+
+@mcp.tool()
+def get_job(job_id: str) -> dict:
+    """Estado de um job: queued|running|done|error, com result (file, url) quando pronto."""
+    j = dict(JOBS.get(job_id) or {"error": "job não encontrado"})
+    if j.get("state") in ("queued", "running"):
+        j["elapsed_s"] = round(time.time() - j["started"], 1)
+    return j
+
+
+@mcp.tool()
+def list_jobs() -> list[dict]:
+    """Lista todos os jobs desta sessão."""
+    return [get_job(k) for k in JOBS]
 
 
 @mcp.tool()
