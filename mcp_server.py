@@ -3,7 +3,15 @@
 Ferramentas: gerar imagem, gerar vídeo (texto→vídeo, imagem→vídeo, primeiro/último quadro),
 mesclar vídeos, adicionar áudio, listar/baixar arquivos e liberar VRAM.
 Mantém um `tela serve` quente por checkpoint (imagem ou vídeo) e troca quando preciso.
-Acesso protegido por token: header `Authorization: Bearer <TOKEN>` (ou `?token=` nos downloads).
+Acesso protegido por token: header `Authorization: Bearer <TOKEN>` (ou `X-API-Key: <TOKEN>`, ou `?token=`).
+
+Genérico para qualquer agente:
+  - MCP (streamable HTTP) em  <URL>/mcp           — Claude, Codex, Gemini CLI, Cursor, Cline, VS Code...
+  - REST/JSON em               <URL>/api/<ferramenta> — agentes sem MCP (curl, scripts, LangChain...)
+      GET  /api/tools                  lista ferramentas e o JSON Schema dos argumentos
+      POST /api/<ferramenta>  {args}   chama a ferramenta, responde o mesmo JSON do MCP
+  - Arquivos: GET <URL>/files/<nome>?token=…  (download) · PUT <URL>/files/<nome> (upload bruto)
+  - GET <URL>/connect  devolve URL e exemplos de configuração para vários clientes.
 """
 import base64, json, os, secrets, shutil, subprocess, threading, time, urllib.request, uuid
 from pathlib import Path
@@ -12,7 +20,7 @@ import uvicorn
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
 from starlette.routing import Route
 
 QUANT = os.environ.get("QUANT", "int4")
@@ -104,7 +112,7 @@ def stop_serve():
 
 
 def _url(path: Path) -> str:
-    return f"{PUBLIC_URL}/files/{path.name}?token={TOKEN}" if PUBLIC_URL else str(path)
+    return f"{PUBLIC_URL or f'http://127.0.0.1:{PORT}'}/files/{path.name}?token={TOKEN}"
 
 
 def _resolve(name: str) -> Path:
@@ -141,7 +149,15 @@ def _job(kind: str, fn, *a) -> dict:
     return {"job_id": jid, "state": "queued", "hint": "chame get_job(job_id) a cada ~30 s até state=done"}
 
 
-mcp = FastMCP("tela", transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
+INSTRUCOES = """Gera imagens e vídeos com MiniMax-H3 numa GPU do Google Colab.
+Fluxo: (1) envie referências com upload_file (ou PUT /files/<nome>); (2) generate_image / generate_video / merge_videos
+devolvem job_id na hora; (3) chame get_job(job_id) a cada ~30 s até state=done; (4) baixe result.url.
+Uma GPU só: os jobs entram em fila e rodam um de cada vez. Use os nomes de arquivo devolvidos (campo file)
+como ref_image / first_frame / last_frame. Vídeos: 24 fps, frames 8k+1 (73≈3 s, 121≈5 s, 241≈10 s, máximo).
+Chame free_vram quando terminar."""
+
+mcp = FastMCP("tela", instructions=INSTRUCOES,
+              transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
 
 
 def _generate_image(prompt: str, size: str = "1216x1664", seed: int = -1, ref_image: str = "") -> dict:
@@ -264,6 +280,16 @@ def upload_file(filename: str, content_base64: str) -> dict:
 
 
 @mcp.tool()
+def upload_url(url: str, filename: str = "") -> dict:
+    """Baixa um arquivo de uma URL pública para o servidor (alternativa ao base64 para arquivos grandes)."""
+    dest = OUT / Path(filename or url.split("?")[0].rstrip("/").split("/")[-1] or f"arquivo-{uuid.uuid4().hex[:6]}").name
+    req = urllib.request.Request(url, headers={"User-Agent": "tela-mcp"})
+    with urllib.request.urlopen(req, timeout=300) as r, open(dest, "wb") as f:
+        shutil.copyfileobj(r, f)
+    return {"file": dest.name, "size_bytes": dest.stat().st_size}
+
+
+@mcp.tool()
 def list_files() -> list[dict]:
     """Lista os arquivos gerados/enviados, com link de download."""
     return [{"file": p.name, "size_mb": round(p.stat().st_size / 1e6, 2), "url": _url(p)}
@@ -284,29 +310,101 @@ def free_vram() -> dict:
     return {"ok": True}
 
 
+def _autorizado(request) -> bool:
+    h = request.headers
+    return TOKEN in (h.get("authorization", "").removeprefix("Bearer ").strip(), h.get("x-api-key", ""),
+                     request.query_params.get("token", ""))
+
+
 async def download(request):
-    if request.query_params.get("token") != TOKEN:
+    if not _autorizado(request):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     p = OUT / Path(request.path_params["name"]).name
+    if request.method == "PUT":
+        dest = p
+        with open(dest, "wb") as f:
+            async for chunk in request.stream():
+                f.write(chunk)
+        return JSONResponse({"file": dest.name, "size_bytes": dest.stat().st_size})
     return FileResponse(p) if p.exists() else JSONResponse({"error": "not found"}, status_code=404)
+
+
+TOOLS = {f.__name__: f for f in (generate_image, generate_video, merge_videos, get_job, list_jobs, add_audio,
+                                  upload_file, upload_url, list_files, status, free_vram)}
+
+
+async def api_tools(request):
+    tools = await mcp.list_tools()
+    return JSONResponse({"instructions": INSTRUCOES,
+                         "tools": [{"name": t.name, "description": t.description, "input_schema": t.inputSchema}
+                                   for t in tools]})
+
+
+async def api_call(request):
+    nome = request.path_params["tool"]
+    if nome not in TOOLS:
+        return JSONResponse({"error": f"ferramenta desconhecida: {nome}", "tools": list(TOOLS)}, status_code=404)
+    try:
+        args = await request.json() if (await request.body()) else {}
+        return JSONResponse(TOOLS[nome](**args))
+    except TypeError as e:
+        return JSONResponse({"error": f"argumentos inválidos: {e}"}, status_code=400)
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"error": str(e)[-2000:]}, status_code=500)
+
+
+def connect_info() -> dict:
+    """URL, token e trechos de configuração prontos para os clientes mais comuns."""
+    base = PUBLIC_URL or f"http://127.0.0.1:{PORT}"
+    mcp_url, auth = f"{base}/mcp", f"Bearer {TOKEN}"
+    return {
+        "url": base, "mcp_url": mcp_url, "token": TOKEN, "rest": f"{base}/api/<ferramenta>",
+        "clientes": {
+            "json_mcpServers (Claude Desktop, Cursor, Windsurf, Cline, Roo, VS Code)": {
+                "mcpServers": {"tela": {"type": "http", "url": mcp_url, "headers": {"Authorization": auth}}}},
+            "claude_code": f'claude mcp add --transport http tela {mcp_url} --header "Authorization: {auth}"',
+            "codex (~/.codex/config.toml)": f'[mcp_servers.tela]\nurl = "{mcp_url}"\nhttp_headers = {{ Authorization = "{auth}" }}',
+            "gemini_cli (~/.gemini/settings.json)": {
+                "mcpServers": {"tela": {"httpUrl": mcp_url, "headers": {"Authorization": auth}}}},
+            "stdio (clientes só-stdio)": f"npx -y mcp-remote {mcp_url} --header \"Authorization: {auth}\"",
+            "env (scripts / skills)": f"export TELA_URL={base}\nexport TELA_TOKEN={TOKEN}",
+            "rest (curl)": f"curl -s -X POST {base}/api/generate_image -H 'Authorization: {auth}' "
+                           f"-H 'Content-Type: application/json' -d '{{\"prompt\":\"a red apple\"}}'",
+        },
+    }
+
+
+async def connect(request):
+    if not _autorizado(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    return JSONResponse(connect_info())
+
+
+async def health(request):
+    return PlainTextResponse("ok")
 
 
 class Auth(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
-        if request.url.path.startswith("/files/"):
+        if request.url.path.startswith("/files/") or request.url.path in ("/health", "/connect"):
             return await call_next(request)
-        if request.headers.get("authorization") != f"Bearer {TOKEN}":
+        if not _autorizado(request):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
         return await call_next(request)
 
 
 def build_app():
     app = mcp.streamable_http_app()
-    app.router.routes.append(Route("/files/{name}", download))
+    app.router.routes += [Route("/files/{name}", download, methods=["GET", "PUT"]),
+                          Route("/api/tools", api_tools, methods=["GET"]),
+                          Route("/api/{tool}", api_call, methods=["POST"]),
+                          Route("/connect", connect, methods=["GET"]),
+                          Route("/health", health, methods=["GET"])]
     app.add_middleware(Auth)
     return app
 
 
 if __name__ == "__main__":
     print("TOKEN:", TOKEN)
+    (OUT / "connect.json").write_text(json.dumps(connect_info(), indent=2, ensure_ascii=False))
     uvicorn.run(build_app(), host="127.0.0.1", port=PORT, log_level="warning")
