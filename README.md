@@ -9,4 +9,4 @@ Notebook para testar o [tela](https://github.com/sfumato-ai/tela) (MiniMax-H3 em
 
 ## MCP (célula 7)
 
-Sobe `mcp_server.py` + túnel Cloudflare com token. Ferramentas: `generate_image`, `generate_video`, `merge_videos`, `add_audio`, `upload_file`, `list_files`, `status`, `free_vram`. A célula imprime o comando `claude mcp add ...` para conectar.
+Sobe `mcp_server.py` + túnel Cloudflare com token. Ferramentas: `generate_image`, `generate_video`, `merge_videos` (assíncronas: retornam `job_id`, consulte com `get_job`), `list_jobs`, `add_audio`, `upload_file`, `list_files`, `status`, `free_vram`. A célula imprime o comando `claude mcp add ...` para conectar.
